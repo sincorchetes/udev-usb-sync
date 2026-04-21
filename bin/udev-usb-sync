@@ -1,0 +1,227 @@
+#!/usr/bin/bash
+#
+# The script is part of udev-usb-sync package
+#
+#    This program is free software: you can redistribute it and/or modify
+#    it under the terms of the Affero GNU General Public License as published by
+#    the Free Software Foundation, either version 3 of the License, or
+#    (at your option) any later version.
+#
+#    This program is distributed in the hope that it will be useful,
+#    but WITHOUT ANY WARRANTY; without even the implied warranty of
+#    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#    GNU General Public License for more details.
+#
+#    You should have received a copy of the GNU General Public License
+#    along with this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+#    @linux-aarhus - root.nix.dk
+#
+# configuration : /etc/udev-usb-sync/udev-usb-sync.conf
+# triggered by  : /etc/udev/rules.d/99-usb-sync.rules
+#
+# contributors: @megavolt (Manjaro Forum)
+#             : @linux-aarhus (Manjaro Forum)
+# inspired by : @kwg (EndeavourOS Forum)
+#
+# Arguments provided by udev rule
+#     $1: usb block device
+#     $2: usb bandwidth reported by device
+#
+
+VERSION='1.2'
+
+START=$(date +%s%N)
+
+if [[ -z ${1:-} || -z ${2:-} ]]; then
+    echo ":: Script: udev-usb-sync version $VERSION"
+    echo ":: See <https://gitlab.manjaro.org/applications/udev-usb-sync>"
+    exit 0
+fi
+
+set -euo pipefail
+
+LANG=C
+LC_NUMERIC=C
+
+CONFIG='/etc/udev-usb-sync/udev-usb-sync.conf'
+
+# --- Security: validate config file permissions before sourcing ---
+load_config() {
+    if [[ ! -f "$CONFIG" ]]; then
+        return
+    fi
+    local owner mode
+    owner=$(stat -c '%U' "$CONFIG")
+    mode=$(stat -c '%a' "$CONFIG")
+    if [[ "$owner" != "root" ]]; then
+        echo "WARNING: $CONFIG is not owned by root (owner: $owner). Skipping." >&2
+        return
+    fi
+    # Reject if group or others have write permission
+    if (( (8#$mode & 8#022) != 0 )); then
+        echo "WARNING: $CONFIG has unsafe permissions ($mode). Skipping." >&2
+        return
+    fi
+    # shellcheck source=/dev/null
+    source "$CONFIG"
+}
+
+AUTOCALC=${AUTOCALC:-1}
+load_config
+
+LOG=${LOG:-1}
+LOGFILE="/var/log/udev-usb-sync.log"
+
+BLOCKDEVICE="$1"
+SPEED="$2"
+
+# --- Logging setup ---
+log() { printf '%(%F %T)T [%s] %s\n' -1 "$1" "${*:2}"; }
+
+if [[ $LOG == 1 ]]; then
+    exec > >(tee -a "$LOGFILE") 2>&1
+fi
+
+log INFO "udev-usb-sync v${VERSION} | kernel: $(uname -r)"
+
+if [[ -f "$CONFIG" ]]; then
+    log INFO "Configuration: $CONFIG"
+else
+    log WARNING "No configuration file found, using defaults."
+fi
+
+# --- Security: validate block device ---
+validate_blockdevice() {
+    local dev="$1"
+    if [[ ! -b "/dev/${dev}" ]]; then
+        log ERROR "/dev/${dev} is not a valid block device. Aborting."
+        exit 1
+    fi
+    if [[ ! -d "/sys/block/${dev}" ]]; then
+        log ERROR "/sys/block/${dev} does not exist. Aborting."
+        exit 1
+    fi
+    # Reject paths with traversal characters
+    if [[ "$dev" == *"/"* || "$dev" == *".."* ]]; then
+        log ERROR "Invalid block device name: ${dev}. Aborting."
+        exit 1
+    fi
+}
+
+validate_blockdevice "$BLOCKDEVICE"
+
+log INFO "Called with -> $BLOCKDEVICE @ ${SPEED} Mbps"
+
+if [[ $AUTOCALC == 1 ]]; then
+    log INFO "Autocalculation is on."
+else
+    log WARNING "Autocalculation is off. Fallback to strict 16MB buffer size."
+fi
+
+# --- Helpers ---
+bdi_path() { echo "/sys/block/${BLOCKDEVICE}/bdi/${1}"; }
+
+bdi_state() {
+    grep . /sys/block/"$BLOCKDEVICE"/bdi/{max_bytes,max_ratio,strict_limit} 2>/dev/null \
+        | sed 's|.*/||' | paste -sd ';'
+}
+
+b2mb() {
+    local bytes="$1"
+    if command -v bc &>/dev/null; then
+        printf '%.0fMB' "$(bc -l <<< "(${bytes} / 1024 / 1024)")"
+    else
+        printf '%dMB' $(( bytes / 1024 / 1024 ))
+    fi
+}
+
+# --- Robustez: verificar soporte sysfs BDI (kernel >= 6.2) ---
+bdi_supported() {
+    [[ -f "$(bdi_path max_bytes)" ]]
+}
+
+if ! bdi_supported; then
+    log WARNING "BDI sysfs interface not available (requires kernel >= 6.2). Skipping buffer tuning."
+    exit 0
+fi
+
+# --- Deshabilitar caché de escritura ---
+disable_write_cache() {
+    if command -v hdparm &>/dev/null; then
+        if hdparm -W 0 "/dev/$BLOCKDEVICE" &>/dev/null; then
+            log INFO "Write cache disabled via hdparm."
+        else
+            log WARNING "hdparm failed to disable write cache."
+        fi
+    else
+        log INFO "hdparm not installed, skipping write cache disable."
+    fi
+}
+
+disable_write_cache
+
+log BDI "$(bdi_state)"
+
+# --- Calcular y aplicar buffer size ---
+# https://docs.kernel.org/admin-guide/abi-testing.html#abi-sys-class-bdi-bdi-max-bytes
+
+# Maximum buffer cap: 512 MB to prevent excessive RAM usage
+MAX_BUFFER_SIZE=536870912
+
+calc_buffer_size() {
+    local speed="$1" buffer_time="$2" safety_factor="$3"
+    local size
+    if command -v bc &>/dev/null; then
+        size=$(printf '%.0f' "$(bc -l <<< "(($speed / 8) * $buffer_time * $safety_factor) * 1024 * 1024")")
+    else
+        # Integer fallback (loses decimal precision but avoids bc dependency)
+        size=$(( (speed / 8) * 1024 * 1024 / 20 ))
+        log WARNING "bc not installed, using integer fallback for buffer calculation."
+    fi
+    # Apply cap
+    if (( size > MAX_BUFFER_SIZE )); then
+        log WARNING "Calculated buffer ${size} exceeds cap, clamping to ${MAX_BUFFER_SIZE}."
+        size=$MAX_BUFFER_SIZE
+    fi
+    echo "$size"
+}
+
+apply_buffer() {
+    local buffer_size="$1"
+    local old_buffer
+    old_buffer=$(< "$(bdi_path max_bytes)")
+    log BUFFER "old -> ${old_buffer} bytes [$(b2mb "${old_buffer}")]"
+    log BUFFER "new -> ${buffer_size} bytes [$(b2mb "${buffer_size}")]"
+    echo "$buffer_size" > "$(bdi_path max_bytes)"
+}
+
+case $AUTOCALC in
+    0)
+        apply_buffer 16777216
+        ;;
+    1)
+        BUFFER_TIME=${BUFFER_TIME:-"0.05"}
+        SAFETY_FACTOR=${SAFETY_FACTOR:-"1.3"}
+        BUFFER_SIZE=$(calc_buffer_size "$SPEED" "$BUFFER_TIME" "$SAFETY_FACTOR")
+        apply_buffer "$BUFFER_SIZE"
+        ;;
+    *)
+        log ERROR "Invalid AUTOCALC value: ${AUTOCALC}. Must be 0 or 1."
+        exit 1
+        ;;
+esac
+
+# https://docs.kernel.org/admin-guide/abi-testing.html#abi-sys-class-bdi-bdi-strict-limit
+if echo 1 > "$(bdi_path strict_limit)"; then
+    log INFO "Strict limit applied."
+else
+    log WARNING "Failed to apply strict limit."
+fi
+
+log BDI "$(bdi_state)"
+
+END=$(date +%s%N)
+DURATION_MS=$(( (END - START) / 1000000 ))
+DURATION_SC=$(printf '%d.%03d' $(( DURATION_MS / 1000 )) $(( DURATION_MS % 1000 )))
+log INFO "Duration: ${DURATION_MS}ms (${DURATION_SC}s)"
